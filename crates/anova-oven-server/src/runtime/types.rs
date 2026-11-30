@@ -135,6 +135,7 @@ impl ControlRequest {
             ControlRequest::Temperature { .. } => "temperature",
             ControlRequest::Lamp { .. } => "lamp",
             ControlRequest::TemperatureUnit { .. } => "temperature_unit",
+            ControlRequest::AtEnd { .. } => "at_end",
         }
     }
 }
@@ -159,6 +160,11 @@ pub enum ControlRequest {
     /// The oven's display unit: `"C"` or `"F"`.
     TemperatureUnit {
         unit: String,
+    },
+    /// Stop the cook when its last stage ends (`off`), or keep holding.
+    /// The server does this, not the oven, so nothing is sent to it.
+    AtEnd {
+        off: bool,
     },
 }
 
@@ -353,6 +359,13 @@ pub enum StoreCommand {
     LinkCookToRecipe {
         recipe_id: String,
         title: String,
+    },
+    /// The cook in flight's turn-off-at-end changed. The local store
+    /// journals it, so it lasts a restart; Firestore ignores it, since it's
+    /// local mode only.
+    SetTurnOffAtEnd {
+        cook_id: String,
+        off: bool,
     },
 }
 

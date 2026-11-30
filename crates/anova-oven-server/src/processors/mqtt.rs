@@ -790,6 +790,15 @@ fn control_request(name: &str, payload: &str) -> Result<ControlRequest, String> 
             }
             _ => Err(format!("temperature wants 25–250 °C, not `{payload}`")),
         },
+        "at_end" => match payload.trim().to_ascii_lowercase().as_str() {
+            "turn the oven off" | "off" => Ok(ControlRequest::AtEnd { off: true }),
+            "keep holding" | "hold" => Ok(ControlRequest::AtEnd { off: false }),
+            _ => Err(format!(
+                "at_end wants {} or {}, not `{payload}`",
+                manual::AT_END[1],
+                manual::AT_END[0]
+            )),
+        },
         other => Err(format!("unknown command `{other}`")),
     }
 }
@@ -1076,6 +1085,15 @@ mod tests {
         assert!(control_request("lamp", "dim").is_err());
         assert!(control_request("timer", "0").is_err());
         assert!(control_request("bogus", "").is_err());
+        assert_eq!(
+            control_request("at_end", "Keep holding"),
+            Ok(ControlRequest::AtEnd { off: false })
+        );
+        assert_eq!(
+            control_request("at_end", "Turn the oven off"),
+            Ok(ControlRequest::AtEnd { off: true })
+        );
+        assert!(control_request("at_end", "later").is_err());
     }
 
     #[test]

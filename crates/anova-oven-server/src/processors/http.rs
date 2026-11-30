@@ -70,6 +70,7 @@ pub(crate) fn router(state: HttpState) -> Router {
         .route("/timer", routing::post(handle_timer))
         .route("/temperature", routing::post(handle_temperature))
         .route("/lamp", routing::post(handle_lamp))
+        .route("/at-end", routing::post(handle_at_end))
         .route("/temperature-unit", routing::post(handle_temperature_unit))
         .route("/current-cook", routing::get(handle_current_cook))
         .route(
@@ -506,6 +507,23 @@ async fn handle_lamp(
     Json(req): Json<LampRequest>,
 ) -> Response {
     control(&state, "/lamp", ControlRequest::Lamp { on: req.on }).await
+}
+
+#[derive(Deserialize)]
+struct AtEndRequest {
+    turn_off: bool,
+}
+
+async fn handle_at_end(
+    State(state): State<Arc<HttpState>>,
+    Json(req): Json<AtEndRequest>,
+) -> Response {
+    control(
+        &state,
+        "/at-end",
+        ControlRequest::AtEnd { off: req.turn_off },
+    )
+    .await
 }
 
 #[derive(Deserialize)]
