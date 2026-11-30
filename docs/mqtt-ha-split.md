@@ -26,6 +26,7 @@ Usable by any MQTT client:
 | `cmd/start` | `{"recipe_id": "…", "started_by": "…"}` (`started_by` optional) |
 | `cmd/start_manual` | `{"title": …, "stages": [...], "started_by": "…"}`: the cook as `POST /start` takes it, plus the optional `started_by`, which `POST /start` does not take |
 | `cmd/stop`, `cmd/next_stage`, `cmd/lamp`, `cmd/temperature`, `cmd/timer` | The controls (the last four local mode only) |
+| `cmd/at_end` | `Turn the oven off` or `Keep holding`: what the running cook does when its last stage ends (local mode) |
 | `cmd/start_in`, `cmd/start_at` | `{"recipe_id", "minutes"}` / `{"recipe_id", "at", "time_zone"}`: start later (local mode) |
 | `cmd/start_scheduled_now`, `cmd/cancel_scheduled_start` | The cook set to start later (local mode) |
 

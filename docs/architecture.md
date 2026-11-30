@@ -653,10 +653,15 @@ without the prefix: `GET /status` is `GET /api/status`. (The pico's own
                           the current stage's setpoint, in its own bulb mode.
 - `POST /lamp`          — local mode, body `{ "on": true }`. The oven only
                           acts on it mid-cook.
+- `POST /at-end`        — local mode, body `{ "turn_off": true }`: whether
+                          the running cook stops when its last stage ends
+                          (as a start's `turn_off_at_end` sets it) or keeps
+                          holding. The server acts on it, not the oven, so
+                          it's journalled with the cook and lasts a restart.
 - `POST /temperature-unit` — local mode, body `{ "unit": "C" }` or `"F"`:
                           the oven's display unit.
 
-                          All five answer `204` once sent (the ack is
+                          All six answer `204` once sent (the ack is
                           tracked, not awaited), `409` if the oven's state
                           doesn't allow it (not cooking, no next stage) and
                           `501` in cloud mode. During a preheat, `/timer`
