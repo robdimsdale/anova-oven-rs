@@ -69,6 +69,23 @@ pub struct SmState {
     /// The recipes have been read at least once, so a scheduled recipe
     /// missing from them is really gone.
     pub recipes_loaded: bool,
+    /// Local mode: what the stage after a preheat is to run, once a
+    /// temperature has gone to the running preheat (see [`AfterPreheat`]).
+    pub after_preheat: Option<AfterPreheat>,
+}
+
+/// The bulb and setpoint the stage after a preheat is to run. When a
+/// preheat ends, the oven gives the next stage the setpoint the preheat was
+/// last set to with `SET_TEMPERATURE_BULBS`, overriding what an
+/// `UPDATE_COOK_STAGES` gave that stage (APO v1, firmware 2.1.16: a preheat
+/// changed from 60 to 70 °C went on to a cook stage of 80 °C at 70 °C). So
+/// the server puts the stage's own setpoint back when it starts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AfterPreheat {
+    pub cook_id: String,
+    pub stage_index: usize,
+    pub mode: String,
+    pub celsius: f32,
 }
 
 /// How long a sent descale counts as on its way without the oven reporting
@@ -131,8 +148,10 @@ pub struct PendingTracker {
 }
 
 /// Every control is acked or timed out within seconds, so this only bounds
-/// a run of controls whose acks went missing.
-const MAX_PENDING_CONTROLS: usize = 16;
+/// a run of controls whose acks went missing. One request can send up to
+/// three commands (a bulb switch in a preheat: bulbs, steam, stages), so
+/// this keeps about the last ten requests.
+const MAX_PENDING_CONTROLS: usize = 32;
 
 #[derive(Clone, Debug)]
 pub struct PendingStart {
@@ -313,16 +332,25 @@ pub fn reduce_command(state: &mut SmState, cmd: StateMachineCommand) -> CommandO
         }
         StateMachineCommand::Control { request, reply } => {
             let (result, effects) = match control(state, &request) {
-                Ok(control) => {
+                Ok(controls) => {
                     info!(target: "sm", request = ?request, "sending control");
-                    let descale = matches!(control, OvenControl::StartDescale);
-                    let effect = send_control(state, request.name(), control);
-                    if let (true, SmEffect::Ws(WsCommand::Control { request_id, .. })) =
-                        (descale, &effect)
-                    {
-                        state.descale_sent = Some((request_id.clone(), Instant::now()));
+                    if let Some(after) = after_preheat(state, &controls) {
+                        state.after_preheat = Some(after);
                     }
-                    (Ok(()), vec![effect])
+                    // In order, each tracked under its own name so that a
+                    // failure says which part failed.
+                    let mut effects = Vec::with_capacity(controls.len());
+                    for (name, control) in controls {
+                        let descale = matches!(control, OvenControl::StartDescale);
+                        let effect = send_control(state, name, control);
+                        if let (true, SmEffect::Ws(WsCommand::Control { request_id, .. })) =
+                            (descale, &effect)
+                        {
+                            state.descale_sent = Some((request_id.clone(), Instant::now()));
+                        }
+                        effects.push(effect);
+                    }
+                    (Ok(()), effects)
                 }
                 Err(e) => (Err(e), Vec::new()),
             };
@@ -649,14 +677,32 @@ fn start_scheduled(state: &mut SmState) -> Result<Vec<SmEffect>, Blocked> {
     Ok(effects)
 }
 
-/// Turn a client's control request into a command for the oven.
+/// What a control request sends to the oven: commands in the order they go,
+/// each with the name it's tracked under, which a `command_failed` event
+/// reports. Most requests send one command, under the request's own name.
+///
+/// During a preheat, the `SET_*` commands for the running preheat go first,
+/// named e.g. `"temperature (preheat)"`, then the stage update under the
+/// request's name. The oven acks an `UPDATE_COOK_STAGES` without applying it
+/// to the preheat it's running (APO v1, firmware 2.1.16), so the update alone
+/// would only take effect when the next stage starts.
+type Controls = Vec<(&'static str, OvenControl)>;
+
+/// One command, under the request's own name.
+fn one(request: &ControlRequest, control: OvenControl) -> Controls {
+    vec![(request.name(), control)]
+}
+
+/// Turn a client's control request into commands for the oven.
 ///
 /// While a preheat runs, the oven copies the first `SET_*` onto the paired
 /// cook stage, so changes to the stages go out as `UPDATE_COOK_STAGES`
 /// instead: a temperature edits the preheat itself, and a timer the cook
 /// stage after it (a preheat has no timer of its own; the oven shows the
-/// next stage's).
-fn control(state: &SmState, request: &ControlRequest) -> Result<OvenControl, SmError> {
+/// next stage's). Because the oven doesn't apply that update to the running
+/// preheat, the change also goes to it as `SET_*` commands, sent first and
+/// built here from the same values as the update (see [`Controls`]).
+fn control(state: &SmState, request: &ControlRequest) -> Result<Controls, SmError> {
     if !state.local {
         return Err(SmError::Unsupported(
             "only available in local mode; Anova's cloud refuses or doesn't relay it".into(),
@@ -666,9 +712,12 @@ fn control(state: &SmState, request: &ControlRequest) -> Result<OvenControl, SmE
         return Err(SmError::Disconnected);
     }
     match request {
-        ControlRequest::Lamp { on } => return Ok(OvenControl::SetLamp { on: *on }),
+        ControlRequest::Lamp { on } => return Ok(one(request, OvenControl::SetLamp { on: *on })),
         ControlRequest::TemperatureUnit { unit } => {
-            return Ok(OvenControl::SetTemperatureUnit { unit: unit.clone() })
+            return Ok(one(
+                request,
+                OvenControl::SetTemperatureUnit { unit: unit.clone() },
+            ))
         }
         // Only from idle: the oven would drop a running cook for it. That
         // includes a cook just sent (`StartPending`) that the oven hasn't
@@ -687,7 +736,7 @@ fn control(state: &SmState, request: &ControlRequest) -> Result<OvenControl, SmE
                     "cancel the scheduled cook before starting a descale".into(),
                 ))
             } else {
-                Ok(OvenControl::StartDescale)
+                Ok(one(request, OvenControl::StartDescale))
             };
         }
         _ => {}
@@ -715,40 +764,70 @@ fn control(state: &SmState, request: &ControlRequest) -> Result<OvenControl, SmE
                 .id
                 .clone()
                 .ok_or_else(|| SmError::Conflict("the next stage has no id".into()))?;
-            Ok(OvenControl::StartStage { stage_id })
+            Ok(one(request, OvenControl::StartStage { stage_id }))
         }
-        // The preheat's own setpoint; the stage after keeps its own.
-        ControlRequest::Temperature { celsius } if in_preheat => {
-            Ok(edit_stages(cook, active..=active, |s| {
-                stages::with_temperature(s, *celsius)
-            }))
-        }
-        ControlRequest::Temperature { celsius } => Ok(OvenControl::SetTemperatureBulbs {
-            mode: status.temperature_bulbs_mode.clone(),
-            celsius: *celsius,
-        }),
+        // The running preheat gets the setpoint now, and the stage update
+        // keeps it for the rest of the preheat. The stage after keeps its own.
+        ControlRequest::Temperature { celsius } if in_preheat => Ok(vec![
+            (
+                "temperature (preheat)",
+                OvenControl::SetTemperatureBulbs {
+                    mode: status.temperature_bulbs_mode.clone(),
+                    celsius: *celsius,
+                },
+            ),
+            (
+                request.name(),
+                edit_stages(cook, active..=active, |s| {
+                    stages::with_temperature(s, *celsius)
+                }),
+            ),
+        ]),
+        ControlRequest::Temperature { celsius } => Ok(one(
+            request,
+            OvenControl::SetTemperatureBulbs {
+                mode: status.temperature_bulbs_mode.clone(),
+                celsius: *celsius,
+            },
+        )),
         ControlRequest::Timer { secs } if in_preheat => {
             if active + 1 >= cook.raw_stages.len() {
                 return Err(SmError::Conflict(
                     "a preheat with no stage after it has no timer to set".into(),
                 ));
             }
-            Ok(edit_stages(cook, active + 1..=active + 1, |s| {
-                stages::with_timer(s, *secs)
-            }))
+            // Only a stage update: the running preheat has no timer to change.
+            Ok(one(
+                request,
+                edit_stages(cook, active + 1..=active + 1, |s| {
+                    stages::with_timer(s, *secs)
+                }),
+            ))
         }
-        ControlRequest::Timer { secs } => Ok(OvenControl::SetTimer { secs: *secs }),
-        // During a preheat, elements, steam and mode change the preheat and
-        // the stage after it, which the oven moves to when the preheat ends.
-        // Changing only the preheat would undo the change at that point.
-        ControlRequest::Elements { top, rear, bottom } if in_preheat => {
-            Ok(edit_stages(cook, active..=active + 1, |s| {
-                stages::with_elements(s, *top, *rear, *bottom)
-            }))
+        ControlRequest::Timer { secs } => Ok(one(request, OvenControl::SetTimer { secs: *secs })),
+        // During a preheat, elements, steam and mode go to the running
+        // preheat as `SET_*` commands, and the stage update carries them on
+        // in the preheat and the stage after it, which the oven moves to when
+        // the preheat ends. Changing only the preheat would undo the change
+        // at that point.
+        ControlRequest::Elements { top, rear, bottom } => {
+            let now = OvenControl::SetHeatingElements {
+                payload: stages::heating_elements_payload(*top, *rear, *bottom),
+            };
+            if in_preheat {
+                Ok(vec![
+                    ("elements (preheat)", now),
+                    (
+                        request.name(),
+                        edit_stages(cook, active..=active + 1, |s| {
+                            stages::with_elements(s, *top, *rear, *bottom)
+                        }),
+                    ),
+                ])
+            } else {
+                Ok(one(request, now))
+            }
         }
-        ControlRequest::Elements { top, rear, bottom } => Ok(OvenControl::SetHeatingElements {
-            payload: stages::heating_elements_payload(*top, *rear, *bottom),
-        }),
         ControlRequest::Steam { pct } => {
             // Wet-bulb (sous vide) cooking reads the wet bulb, which needs
             // steam to keep its wick wet.
@@ -763,14 +842,20 @@ fn control(state: &SmState, request: &ControlRequest) -> Result<OvenControl, SmE
                     "a wet-bulb (sous vide) cook needs steam; switch to dry first".into(),
                 ));
             }
+            // In the steam mode of the bulb the oven is running on.
+            let now = OvenControl::SetSteamGenerators {
+                payload: stages::steam_generators_payload(&status.temperature_bulbs_mode, *pct),
+            };
             if in_preheat {
-                Ok(edit_stages(cook, active..=active + 1, |s| {
-                    stages::with_steam(s, *pct)
-                }))
+                Ok(vec![
+                    ("steam (preheat)", now),
+                    (
+                        request.name(),
+                        edit_stages(cook, active..=active + 1, |s| stages::with_steam(s, *pct)),
+                    ),
+                ])
             } else {
-                Ok(OvenControl::SetSteamGenerators {
-                    payload: stages::steam_generators_payload(&status.temperature_bulbs_mode, *pct),
-                })
+                Ok(one(request, now))
             }
         }
         ControlRequest::Mode { mode, celsius } => {
@@ -822,16 +907,69 @@ fn control(state: &SmState, request: &ControlRequest) -> Result<OvenControl, SmE
                     .collect::<Option<Vec<f32>>>()
                     .ok_or_else(no_setpoint)?;
                 let mut raw = cook.raw_stages.clone();
-                for (stage, c) in raw[edited].iter_mut().zip(setpoints) {
-                    *stage = stages::with_bulbs_mode(stage, mode, c);
+                for (stage, c) in raw[edited].iter_mut().zip(&setpoints) {
+                    *stage = stages::with_bulbs_mode(stage, mode, *c);
                 }
-                Ok(update_cook_stages(&raw))
+                // The running preheat gets the new bulb at its setpoint, and,
+                // if the bulb changed with steam on, the steam its edited
+                // stage now has (dry → wet runs at the wet bulb's humidity,
+                // not the old steam percentage).
+                let preheat = &cook.raw_stages[active];
+                let old_mode = if stages::is_wet_bulb(preheat) {
+                    "wet"
+                } else {
+                    "dry"
+                };
+                let mut controls = vec![(
+                    "mode (preheat)",
+                    OvenControl::SetTemperatureBulbs {
+                        mode: mode.clone(),
+                        celsius: setpoints[0],
+                    },
+                )];
+                let steam = stages::stage_steam_pct(preheat);
+                if let Some(pct) = (steam > 0.0)
+                    .then(|| stages::switched_steam_pct(old_mode, mode, Some(steam)))
+                    .flatten()
+                {
+                    controls.push((
+                        "mode (preheat steam)",
+                        OvenControl::SetSteamGenerators {
+                            payload: stages::steam_generators_payload(mode, pct),
+                        },
+                    ));
+                }
+                controls.push((request.name(), update_cook_stages(&raw)));
+                Ok(controls)
             } else {
                 let celsius = celsius.or(current.map(keep)).ok_or_else(no_setpoint)?;
-                Ok(OvenControl::SetTemperatureBulbs {
-                    mode: mode.clone(),
-                    celsius,
-                })
+                let mut controls = one(
+                    request,
+                    OvenControl::SetTemperatureBulbs {
+                        mode: mode.clone(),
+                        celsius,
+                    },
+                );
+                // Steam on and the bulb switched: the steam moves to the new
+                // bulb's steam mode, as a preheat's does, or the cook would
+                // run dry bulb on relative humidity (or wet on a steam
+                // percentage). Dry → wet doesn't need the old number, so it
+                // goes even if the oven hasn't reported one.
+                if status.steam_generator_mode != "idle" {
+                    if let Some(pct) = stages::switched_steam_pct(
+                        &status.temperature_bulbs_mode,
+                        mode,
+                        status.steam_target_pct,
+                    ) {
+                        controls.push((
+                            "mode (steam)",
+                            OvenControl::SetSteamGenerators {
+                                payload: stages::steam_generators_payload(mode, pct),
+                            },
+                        ));
+                    }
+                }
+                Ok(controls)
             }
         }
         ControlRequest::AtEnd { .. } => {
@@ -843,6 +981,83 @@ fn control(state: &SmState, request: &ControlRequest) -> Result<OvenControl, SmE
             unreachable!("handled above")
         }
     }
+}
+
+/// When `controls` set the running preheat's temperature: what the stage
+/// after it is to run, from the stage update sent with it.
+fn after_preheat(state: &SmState, controls: &Controls) -> Option<AfterPreheat> {
+    let sets_preheat = controls.iter().any(|(name, c)| {
+        name.ends_with("(preheat)") && matches!(c, OvenControl::SetTemperatureBulbs { .. })
+    });
+    if !sets_preheat {
+        return None;
+    }
+    let stages = controls.iter().find_map(|(_, c)| match c {
+        OvenControl::UpdateCookStages { stages } => Some(stages),
+        _ => None,
+    })?;
+    let stage_index = state.status.as_ref()?.active_stage_index? + 1;
+    let next = stages.get(stage_index)?;
+    Some(AfterPreheat {
+        cook_id: state.oven_cook.as_ref()?.cook_id.clone(),
+        stage_index,
+        mode: if stages::is_wet_bulb(next) {
+            "wet"
+        } else {
+            "dry"
+        }
+        .into(),
+        celsius: stages::stage_setpoint_c(next)?,
+    })
+}
+
+/// Once the stage after an edited preheat starts, put its own bulb and
+/// setpoint back if the oven carried the preheat's over (see
+/// [`AfterPreheat`]). Forgotten once that stage starts, or the cook ends or
+/// changes.
+fn restore_after_preheat(state: &mut SmState, status: &OvenStatus) -> Vec<SmEffect> {
+    let Some(after) = state.after_preheat.clone() else {
+        return Vec::new();
+    };
+    let same_cook = state
+        .oven_cook
+        .as_ref()
+        .is_some_and(|c| c.cook_id == after.cook_id);
+    match status.active_stage_index {
+        // Still in the preheat.
+        Some(i) if i < after.stage_index && same_cook && status.is_cooking() => return Vec::new(),
+        Some(i) if i == after.stage_index && same_cook && status.is_cooking() => {}
+        _ => {
+            state.after_preheat = None;
+            return Vec::new();
+        }
+    }
+    state.after_preheat = None;
+    let target = if status.temperature_bulbs_mode == "wet" {
+        status.wet_target_temperature_c
+    } else {
+        status.target_temperature_c
+    };
+    if status.temperature_bulbs_mode == after.mode
+        && target.is_some_and(|t| (t - after.celsius).abs() < 0.5)
+    {
+        return Vec::new();
+    }
+    info!(
+        target: "sm",
+        stage = after.stage_index,
+        mode = %after.mode,
+        celsius = after.celsius,
+        "putting back the setpoint the preheat carried over"
+    );
+    vec![send_control(
+        state,
+        "temperature (after preheat)",
+        OvenControl::SetTemperatureBulbs {
+            mode: after.mode,
+            celsius: after.celsius,
+        },
+    )]
 }
 
 /// Set the running cook's turn-off-at-end, kept on its last stage as a start
@@ -1185,6 +1400,7 @@ fn apply_apo_state(state: &mut SmState, status: OvenStatus) -> Vec<SmEffect> {
     if status.is_descaling() {
         state.descale_sent = None;
     }
+    effects.extend(restore_after_preheat(state, &status));
     state.status = Some(status);
     effects.extend(turn_off_when_done(state));
     effects.push(SmEffect::PublishReadModel);
@@ -2099,7 +2315,7 @@ mod tests {
         let mut state = cooking_on(&["cook"], 0);
         state.local = false;
         assert!(matches!(
-            control(&state, &ControlRequest::Lamp { on: true }),
+            main_control(&state, &ControlRequest::Lamp { on: true }),
             Err(SmError::Unsupported(_))
         ));
     }
@@ -2108,12 +2324,12 @@ mod tests {
     fn next_stage_starts_the_following_stage_by_id() {
         let state = cooking_on(&["preheat", "cook"], 0);
         assert!(matches!(
-            control(&state, &ControlRequest::NextStage),
+            main_control(&state, &ControlRequest::NextStage),
             Ok(OvenControl::StartStage { stage_id }) if stage_id == "stage-1"
         ));
         let last = cooking_on(&["preheat", "cook"], 1);
         assert!(matches!(
-            control(&last, &ControlRequest::NextStage),
+            main_control(&last, &ControlRequest::NextStage),
             Err(SmError::Conflict(_))
         ));
     }
@@ -2123,46 +2339,46 @@ mod tests {
         let mut state = local_state();
         let _ = apply_apo_state(&mut state, oven_status("idle", 0));
         assert!(matches!(
-            control(&state, &ControlRequest::Timer { secs: 60 }),
+            main_control(&state, &ControlRequest::Timer { secs: 60 }),
             Err(SmError::NotCooking)
         ));
         // The lamp and unit don't.
-        assert!(control(&state, &ControlRequest::Lamp { on: true }).is_ok());
+        assert!(main_control(&state, &ControlRequest::Lamp { on: true }).is_ok());
     }
 
     #[test]
     fn descale_starts_only_from_idle() {
         let mut state = local_state();
         assert!(matches!(
-            control(&state, &ControlRequest::Descale),
+            main_control(&state, &ControlRequest::Descale),
             Err(SmError::Disconnected)
         ));
         let _ = apply_apo_state(&mut state, oven_status("idle", 0));
         assert!(matches!(
-            control(&state, &ControlRequest::Descale),
+            main_control(&state, &ControlRequest::Descale),
             Ok(OvenControl::StartDescale)
         ));
         // A start sent but not yet reported: the oven still says idle.
         let mut starting = state.clone();
         starting.lifecycle = Lifecycle::StartPending;
         assert!(matches!(
-            control(&starting, &ControlRequest::Descale),
+            main_control(&starting, &ControlRequest::Descale),
             Err(SmError::Conflict(m)) if m.contains("stop the cook")
         ));
         let _ = apply_apo_state(&mut state, oven_status("descale", 0));
         assert!(matches!(
-            control(&state, &ControlRequest::Descale),
+            main_control(&state, &ControlRequest::Descale),
             Err(SmError::Conflict(m)) if m.contains("already")
         ));
         let cooking = cooking_on(&["cook"], 0);
         assert!(matches!(
-            control(&cooking, &ControlRequest::Descale),
+            main_control(&cooking, &ControlRequest::Descale),
             Err(SmError::Conflict(m)) if m.contains("stop the cook")
         ));
         let mut cloud = cooking_on(&["cook"], 0);
         cloud.local = false;
         assert!(matches!(
-            control(&cloud, &ControlRequest::Descale),
+            main_control(&cloud, &ControlRequest::Descale),
             Err(SmError::Unsupported(_))
         ));
     }
@@ -2171,7 +2387,7 @@ mod tests {
     fn descale_waits_for_a_scheduled_cook() {
         let state = scheduled_state();
         assert!(matches!(
-            control(&state, &ControlRequest::Descale),
+            main_control(&state, &ControlRequest::Descale),
             Err(SmError::Conflict(m)) if m.contains("scheduled")
         ));
     }
@@ -2180,11 +2396,11 @@ mod tests {
     fn cook_stage_edits_use_set_commands() {
         let state = cooking_on(&["preheat", "cook"], 1);
         assert!(matches!(
-            control(&state, &ControlRequest::Timer { secs: 60 }),
+            main_control(&state, &ControlRequest::Timer { secs: 60 }),
             Ok(OvenControl::SetTimer { secs: 60 })
         ));
         assert!(matches!(
-            control(&state, &ControlRequest::Temperature { celsius: 180.0 }),
+            main_control(&state, &ControlRequest::Temperature { celsius: 180.0 }),
             Ok(OvenControl::SetTemperatureBulbs { mode, celsius }) if mode == "dry" && celsius == 180.0
         ));
     }
@@ -2194,7 +2410,7 @@ mod tests {
         let state = cooking_on(&["preheat", "cook"], 0);
 
         let Ok(OvenControl::UpdateCookStages { stages }) =
-            control(&state, &ControlRequest::Temperature { celsius: 180.0 })
+            main_control(&state, &ControlRequest::Temperature { celsius: 180.0 })
         else {
             panic!("expected an update");
         };
@@ -2214,13 +2430,473 @@ mod tests {
         assert_eq!(stages[0]["stageTransitionType"], "automatic");
 
         let Ok(OvenControl::UpdateCookStages { stages }) =
-            control(&state, &ControlRequest::Timer { secs: 90 })
+            main_control(&state, &ControlRequest::Timer { secs: 90 })
         else {
             panic!("expected an update");
         };
         // The timer the oven shows during a preheat is the next stage's.
         assert_eq!(stages[1]["timer"]["initial"], 90);
         assert_eq!(stages[0]["timer"]["initial"], 600);
+    }
+
+    /// The command itself that `control` sends for `request` (during a
+    /// preheat, the stage update).
+    fn main_control(state: &SmState, request: &ControlRequest) -> Result<OvenControl, SmError> {
+        control(state, request).map(|controls| {
+            controls
+                .into_iter()
+                .find(|(name, _)| *name == request.name())
+                .expect("the request's own command")
+                .1
+        })
+    }
+
+    /// What `control` sends to the running preheat for `request`: the
+    /// commands named "… (preheat…)".
+    fn preheat_controls(state: &SmState, request: ControlRequest) -> Vec<OvenControl> {
+        control(state, &request)
+            .expect("accepted")
+            .into_iter()
+            .filter(|(name, _)| name.contains("(preheat"))
+            .map(|(_, c)| c)
+            .collect()
+    }
+
+    /// The controls `reduce_command` sends for `request`, in order, with the
+    /// name each is tracked under.
+    fn sent_controls(
+        state: &mut SmState,
+        request: ControlRequest,
+    ) -> Vec<(OvenControl, &'static str)> {
+        let (reply, _rx) = oneshot::channel();
+        let outcome = reduce_command(state, StateMachineCommand::Control { request, reply });
+        let mut sent = Vec::new();
+        for effect in outcome.effects {
+            if let SmEffect::Ws(WsCommand::Control {
+                request_id,
+                control,
+            }) = effect
+            {
+                let name = state
+                    .pending
+                    .controls
+                    .iter()
+                    .find(|(id, _)| *id == request_id)
+                    .map(|(_, name)| *name)
+                    .expect("tracked");
+                sent.push((control, name));
+            }
+        }
+        sent
+    }
+
+    /// `state` cooking on the wet bulb at 65 °C in every stage, with steam.
+    fn on_the_wet_bulb(state: SmState) -> SmState {
+        let mut state = with_steam_on(state);
+        for raw in &mut state.oven_cook.as_mut().unwrap().raw_stages {
+            *raw = stages::with_bulbs_mode(raw, "wet", 65.0);
+        }
+        let status = state.status.as_mut().unwrap();
+        status.temperature_bulbs_mode = "wet".into();
+        status.steam_generator_mode = "relative-humidity".into();
+        state
+    }
+
+    #[test]
+    fn preheat_edits_also_go_to_the_running_preheat() {
+        let state = with_steam_on(cooking_on(&["preheat", "cook"], 0));
+        assert!(matches!(
+            preheat_controls(&state, ControlRequest::Temperature { celsius: 180.0 }).as_slice(),
+            [OvenControl::SetTemperatureBulbs { mode, celsius }] if mode == "dry" && *celsius == 180.0
+        ));
+        assert!(matches!(
+            preheat_controls(
+                &state,
+                ControlRequest::Elements {
+                    top: true,
+                    rear: false,
+                    bottom: false
+                }
+            )
+            .as_slice(),
+            [OvenControl::SetHeatingElements { .. }]
+        ));
+        // A sent setpoint, within the wet bulb's range.
+        assert!(matches!(
+            preheat_controls(&state, ControlRequest::Mode { mode: "wet".into(), celsius: Some(70.0) }).as_slice(),
+            [OvenControl::SetTemperatureBulbs { mode, celsius }, OvenControl::SetSteamGenerators { .. }]
+                if mode == "wet" && *celsius == 70.0
+        ));
+        // The timer is the next stage's; the preheat has none to change.
+        assert!(preheat_controls(&state, ControlRequest::Timer { secs: 90 }).is_empty());
+    }
+
+    #[test]
+    fn steam_for_a_running_preheat_follows_its_bulb() {
+        let dry = with_steam_on(cooking_on(&["preheat", "cook"], 0));
+        let sent = preheat_controls(&dry, ControlRequest::Steam { pct: 40.0 });
+        let [OvenControl::SetSteamGenerators { payload }] = sent.as_slice() else {
+            panic!("expected one steam command");
+        };
+        assert_eq!(payload["mode"], "steam-percentage");
+        assert_eq!(payload["steamPercentage"]["setpoint"], 40.0);
+
+        // In a wet preheat the same request is a relative humidity, as in
+        // the stage update sent with it.
+        let wet = on_the_wet_bulb(cooking_on(&["preheat", "cook"], 0));
+        let sent = preheat_controls(&wet, ControlRequest::Steam { pct: 40.0 });
+        let [OvenControl::SetSteamGenerators { payload }] = sent.as_slice() else {
+            panic!("expected one steam command");
+        };
+        assert_eq!(payload["mode"], "relative-humidity");
+        assert_eq!(payload["relativeHumidity"]["setpoint"], 40.0);
+        let stages = stage_update(&wet, ControlRequest::Steam { pct: 40.0 });
+        assert_eq!(stages[0]["steamGenerators"]["mode"], "relative-humidity");
+    }
+
+    #[test]
+    fn dry_to_wet_mid_preheat_sends_bulbs_steam_and_stages() {
+        let mut state = with_steam_on(cooking_on(&["preheat", "cook"], 0));
+        let sent = sent_controls(
+            &mut state,
+            ControlRequest::Mode {
+                mode: "wet".into(),
+                celsius: None,
+            },
+        );
+        let [(OvenControl::SetTemperatureBulbs { mode, celsius }, bulbs_name), (OvenControl::SetSteamGenerators { payload }, steam_name), (OvenControl::UpdateCookStages { stages }, stages_name)] =
+            sent.as_slice()
+        else {
+            panic!("expected bulbs, steam, then stages; got {sent:?}");
+        };
+        // No setpoint sent: the preheat's own, brought into the wet range.
+        assert_eq!((mode.as_str(), *celsius), ("wet", 100.0));
+        // The running preheat's steam is what its edited stage now has:
+        // the wet bulb's humidity, not the old 30 % steam percentage.
+        assert_eq!(payload["mode"], "relative-humidity");
+        assert_eq!(
+            payload["relativeHumidity"]["setpoint"],
+            stages::WET_BULB_HUMIDITY_PCT
+        );
+        assert_eq!(&stages[0]["steamGenerators"], payload);
+        assert_eq!(
+            [*bulbs_name, *steam_name, *stages_name],
+            ["mode (preheat)", "mode (preheat steam)", "mode"]
+        );
+    }
+
+    #[test]
+    fn wet_to_dry_mid_preheat_moves_the_running_steam_too() {
+        let state = on_the_wet_bulb(cooking_on(&["preheat", "cook"], 0));
+        let request = ControlRequest::Mode {
+            mode: "dry".into(),
+            celsius: Some(180.0),
+        };
+        let stages = stage_update(&state, request.clone());
+        let sent = preheat_controls(&state, request);
+        let [OvenControl::SetTemperatureBulbs { mode, .. }, OvenControl::SetSteamGenerators { payload }] =
+            sent.as_slice()
+        else {
+            panic!("expected bulbs, then steam");
+        };
+        assert_eq!(mode, "dry");
+        assert_eq!(payload["mode"], "steam-percentage");
+        assert_eq!(&stages[0]["steamGenerators"], payload);
+    }
+
+    #[test]
+    fn a_preheat_mode_change_without_steam_sends_no_steam() {
+        let state = cooking_on(&["preheat", "cook"], 0);
+        assert!(matches!(
+            preheat_controls(
+                &state,
+                ControlRequest::Mode {
+                    mode: "dry".into(),
+                    celsius: Some(150.0)
+                }
+            )
+            .as_slice(),
+            [OvenControl::SetTemperatureBulbs { .. }]
+        ));
+    }
+
+    #[test]
+    fn a_preheat_mode_change_to_the_same_bulb_leaves_the_steam() {
+        // Dry at 30 % steam, "switched" to dry at a new setpoint: the steam
+        // is already in the right mode, so only the bulbs and the stages.
+        let mut state = with_steam_on(cooking_on(&["preheat", "cook"], 0));
+        let sent = sent_controls(
+            &mut state,
+            ControlRequest::Mode {
+                mode: "dry".into(),
+                celsius: Some(150.0),
+            },
+        );
+        assert!(matches!(
+            sent.as_slice(),
+            [
+                (OvenControl::SetTemperatureBulbs { .. }, "mode (preheat)"),
+                (OvenControl::UpdateCookStages { .. }, "mode")
+            ]
+        ));
+    }
+
+    #[test]
+    fn switched_steam_follows_the_new_bulb() {
+        use stages::{switched_steam_pct, WET_BULB_HUMIDITY_PCT};
+        assert_eq!(
+            switched_steam_pct("dry", "wet", Some(30.0)),
+            Some(WET_BULB_HUMIDITY_PCT)
+        );
+        // Dry → wet doesn't need the old number.
+        assert_eq!(
+            switched_steam_pct("dry", "wet", None),
+            Some(WET_BULB_HUMIDITY_PCT)
+        );
+        assert_eq!(switched_steam_pct("wet", "dry", Some(80.0)), Some(80.0));
+        assert_eq!(switched_steam_pct("wet", "dry", None), None);
+        assert_eq!(switched_steam_pct("dry", "dry", Some(30.0)), None);
+        assert_eq!(switched_steam_pct("wet", "wet", Some(100.0)), None);
+    }
+
+    #[test]
+    fn cook_stage_edits_send_one_command() {
+        for request in [
+            ControlRequest::Temperature { celsius: 180.0 },
+            ControlRequest::Steam { pct: 40.0 },
+        ] {
+            let mut state = with_steam_on(cooking_on(&["preheat", "cook"], 1));
+            let sent = sent_controls(&mut state, request.clone());
+            assert_eq!(sent.len(), 1, "{request:?}: {sent:?}");
+            assert_eq!(sent[0].1, request.name());
+        }
+    }
+
+    #[test]
+    fn a_cook_stage_mode_switch_moves_the_steam_too() {
+        // Dry at 30 % steam, switched to wet: bulbs, then the wet bulb's
+        // humidity.
+        let mut state = with_steam_on(cooking_on(&["cook"], 0));
+        state.status.as_mut().unwrap().steam_target_pct = Some(30.0);
+        let sent = sent_controls(
+            &mut state,
+            ControlRequest::Mode {
+                mode: "wet".into(),
+                celsius: Some(65.0),
+            },
+        );
+        let [(OvenControl::SetTemperatureBulbs { mode, .. }, "mode"), (OvenControl::SetSteamGenerators { payload }, "mode (steam)")] =
+            sent.as_slice()
+        else {
+            panic!("expected bulbs, then steam; got {sent:?}");
+        };
+        assert_eq!(mode, "wet");
+        assert_eq!(payload["mode"], "relative-humidity");
+        assert_eq!(
+            payload["relativeHumidity"]["setpoint"],
+            stages::WET_BULB_HUMIDITY_PCT
+        );
+
+        // Wet at 100 % RH, switched to dry: the number, as a percentage.
+        let mut state = with_steam_on(cooking_on(&["cook"], 0));
+        let status = state.status.as_mut().unwrap();
+        status.temperature_bulbs_mode = "wet".into();
+        status.steam_generator_mode = "relative-humidity".into();
+        status.steam_target_pct = Some(100.0);
+        let sent = sent_controls(
+            &mut state,
+            ControlRequest::Mode {
+                mode: "dry".into(),
+                celsius: Some(180.0),
+            },
+        );
+        let [(OvenControl::SetTemperatureBulbs { .. }, "mode"), (OvenControl::SetSteamGenerators { payload }, "mode (steam)")] =
+            sent.as_slice()
+        else {
+            panic!("expected bulbs, then steam; got {sent:?}");
+        };
+        assert_eq!(payload["mode"], "steam-percentage");
+        assert_eq!(payload["steamPercentage"]["setpoint"], 100.0);
+    }
+
+    #[test]
+    fn dry_to_wet_on_a_cook_stage_needs_no_reported_steam_target() {
+        // Steam on, but the oven reported no setpoint for it.
+        let mut state = with_steam_on(cooking_on(&["cook"], 0));
+        state.status.as_mut().unwrap().steam_target_pct = None;
+        let sent = sent_controls(
+            &mut state,
+            ControlRequest::Mode {
+                mode: "wet".into(),
+                celsius: Some(65.0),
+            },
+        );
+        let [(OvenControl::SetTemperatureBulbs { .. }, "mode"), (OvenControl::SetSteamGenerators { payload }, "mode (steam)")] =
+            sent.as_slice()
+        else {
+            panic!("expected bulbs, then steam; got {sent:?}");
+        };
+        assert_eq!(payload["mode"], "relative-humidity");
+        assert_eq!(
+            payload["relativeHumidity"]["setpoint"],
+            stages::WET_BULB_HUMIDITY_PCT
+        );
+    }
+
+    #[test]
+    fn a_cook_stage_mode_change_sends_no_steam_unless_needed() {
+        // Steam off: only the bulbs.
+        let mut state = cooking_on(&["cook"], 0);
+        let sent = sent_controls(
+            &mut state,
+            ControlRequest::Mode {
+                mode: "dry".into(),
+                celsius: Some(150.0),
+            },
+        );
+        assert!(matches!(
+            sent.as_slice(),
+            [(OvenControl::SetTemperatureBulbs { .. }, "mode")]
+        ));
+        // Same bulb, steam on: the steam is already in the right mode.
+        let mut state = with_steam_on(cooking_on(&["cook"], 0));
+        state.status.as_mut().unwrap().steam_target_pct = Some(30.0);
+        let sent = sent_controls(
+            &mut state,
+            ControlRequest::Mode {
+                mode: "dry".into(),
+                celsius: Some(150.0),
+            },
+        );
+        assert!(matches!(
+            sent.as_slice(),
+            [(OvenControl::SetTemperatureBulbs { .. }, "mode")]
+        ));
+    }
+
+    #[test]
+    fn a_preheat_edit_sends_the_preheat_change_then_the_stages() {
+        let mut state = with_steam_on(cooking_on(&["preheat", "cook"], 0));
+        let sent = sent_controls(&mut state, ControlRequest::Temperature { celsius: 180.0 });
+        assert!(matches!(
+            sent.as_slice(),
+            [
+                (
+                    OvenControl::SetTemperatureBulbs { .. },
+                    "temperature (preheat)"
+                ),
+                (OvenControl::UpdateCookStages { .. }, "temperature")
+            ]
+        ));
+    }
+
+    /// `state`'s oven, reporting `stage` as running at `celsius` dry.
+    fn report_stage(state: &mut SmState, stage: usize, celsius: f32) -> Vec<SmEffect> {
+        let mut status = state.status.clone().unwrap();
+        status.active_stage_index = Some(stage);
+        status.temperature_bulbs_mode = "dry".into();
+        status.target_temperature_c = Some(celsius);
+        apply_apo_state(state, status)
+    }
+
+    fn sent_in(effects: &[SmEffect]) -> Vec<&OvenControl> {
+        effects
+            .iter()
+            .filter_map(|e| match e {
+                SmEffect::Ws(WsCommand::Control { control, .. }) => Some(control),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_preheat_temperature_is_not_carried_into_the_next_stage() {
+        // Preheat and cook stage both at 200 °C; the preheat changed to 180.
+        let mut state = cooking_on(&["preheat", "cook"], 0);
+        sent_controls(&mut state, ControlRequest::Temperature { celsius: 180.0 });
+        assert!(state.after_preheat.is_some());
+
+        // Still preheating: nothing yet.
+        assert!(sent_in(&report_stage(&mut state, 0, 180.0)).is_empty());
+        assert!(state.after_preheat.is_some());
+
+        // The cook stage starts at the preheat's 180: its own 200 goes back.
+        let effects = report_stage(&mut state, 1, 180.0);
+        assert!(matches!(
+            sent_in(&effects).as_slice(),
+            [OvenControl::SetTemperatureBulbs { mode, celsius }] if mode == "dry" && *celsius == 200.0
+        ));
+        let name = state.pending.controls.last().map(|(_, n)| *n);
+        assert_eq!(name, Some("temperature (after preheat)"));
+        assert!(state.after_preheat.is_none());
+        // Only once.
+        assert!(sent_in(&report_stage(&mut state, 1, 180.0)).is_empty());
+    }
+
+    #[test]
+    fn a_next_stage_already_on_its_setpoint_is_left_alone() {
+        let mut state = cooking_on(&["preheat", "cook"], 0);
+        sent_controls(&mut state, ControlRequest::Temperature { celsius: 180.0 });
+        assert!(sent_in(&report_stage(&mut state, 1, 200.0)).is_empty());
+        assert!(state.after_preheat.is_none());
+    }
+
+    #[test]
+    fn a_mode_switch_mid_preheat_keeps_the_next_stages_setpoint() {
+        // Preheat at 220, cook stage at 80, both dry with steam; to wet with
+        // no setpoint: the preheat runs wet 100, the cook stage wet 80.
+        let mut state = with_steam_on(cooking_on(&["preheat", "cook"], 0));
+        let raw = &mut state.oven_cook.as_mut().unwrap().raw_stages;
+        raw[0] = stages::with_temperature(&raw[0], 220.0);
+        raw[1] = stages::with_temperature(&raw[1], 80.0);
+        sent_controls(
+            &mut state,
+            ControlRequest::Mode {
+                mode: "wet".into(),
+                celsius: None,
+            },
+        );
+        let after = state.after_preheat.clone().expect("recorded");
+        assert_eq!((after.mode.as_str(), after.celsius), ("wet", 80.0));
+    }
+
+    #[test]
+    fn elements_and_timer_edits_record_nothing_to_restore() {
+        let mut state = cooking_on(&["preheat", "cook"], 0);
+        sent_controls(&mut state, ControlRequest::Timer { secs: 90 });
+        sent_controls(
+            &mut state,
+            ControlRequest::Elements {
+                top: true,
+                rear: false,
+                bottom: false,
+            },
+        );
+        assert!(state.after_preheat.is_none());
+    }
+
+    #[test]
+    fn a_stopped_cook_forgets_the_setpoint_to_restore() {
+        let mut state = cooking_on(&["preheat", "cook"], 0);
+        sent_controls(&mut state, ControlRequest::Temperature { celsius: 180.0 });
+        let mut idle = state.status.clone().unwrap();
+        idle.mode = "idle".into();
+        idle.active_stage_index = None;
+        let effects = apply_apo_state(&mut state, idle);
+        assert!(state.after_preheat.is_none());
+        assert!(!sent_in(&effects)
+            .iter()
+            .any(|c| matches!(c, OvenControl::SetTemperatureBulbs { .. })));
+    }
+
+    #[test]
+    fn a_timer_during_a_preheat_sends_one_stage_update() {
+        let mut state = cooking_on(&["preheat", "cook"], 0);
+        let sent = sent_controls(&mut state, ControlRequest::Timer { secs: 90 });
+        assert!(matches!(
+            sent.as_slice(),
+            [(OvenControl::UpdateCookStages { .. }, "timer")]
+        ));
     }
 
     /// `state` with steam on: in every stage, and in the oven's status.
@@ -2233,7 +2909,7 @@ mod tests {
     }
 
     fn stage_update(state: &SmState, request: ControlRequest) -> Vec<serde_json::Value> {
-        match control(state, &request) {
+        match main_control(state, &request) {
             Ok(OvenControl::UpdateCookStages { stages }) => stages,
             other => panic!("expected a stage update, got {other:?}"),
         }
@@ -2342,12 +3018,12 @@ mod tests {
         // Dry at 180 °C, switched to wet with no setpoint: the most wet
         // bulb takes.
         assert!(matches!(
-            control(&state, &ControlRequest::Mode { mode: "wet".into(), celsius: None }),
+            main_control(&state, &ControlRequest::Mode { mode: "wet".into(), celsius: None }),
             Ok(OvenControl::SetTemperatureBulbs { mode, celsius }) if mode == "wet" && celsius == 100.0
         ));
         // An out-of-range setpoint that was asked for is refused.
         assert!(matches!(
-            control(
+            main_control(
                 &state,
                 &ControlRequest::Mode {
                     mode: "wet".into(),
@@ -2357,7 +3033,7 @@ mod tests {
             Err(SmError::Conflict(_))
         ));
         assert!(matches!(
-            control(&state, &ControlRequest::Mode { mode: "dry".into(), celsius: None }),
+            main_control(&state, &ControlRequest::Mode { mode: "dry".into(), celsius: None }),
             Ok(OvenControl::SetTemperatureBulbs { mode, celsius }) if mode == "dry" && celsius == 180.0
         ));
     }
@@ -2365,7 +3041,8 @@ mod tests {
     #[test]
     fn steam_follows_the_bulb_mode_and_a_wet_cook_keeps_some() {
         let mut state = cooking_on(&["cook"], 0);
-        let steam = |state: &SmState, pct| match control(state, &ControlRequest::Steam { pct }) {
+        let steam = |state: &SmState, pct| match main_control(state, &ControlRequest::Steam { pct })
+        {
             Ok(OvenControl::SetSteamGenerators { payload }) => Ok(payload),
             Ok(other) => panic!("expected a steam command, got {other:?}"),
             Err(e) => Err(e),
@@ -2397,7 +3074,7 @@ mod tests {
         let mut wet = cooking_on(&["preheat", "cook"], 0);
         wet.oven_cook.as_mut().unwrap().raw_stages = stages;
         assert!(matches!(
-            control(&wet, &ControlRequest::Steam { pct: 0.0 }),
+            main_control(&wet, &ControlRequest::Steam { pct: 0.0 }),
             Err(SmError::Conflict(_))
         ));
     }
@@ -2410,21 +3087,27 @@ mod tests {
         };
         // Mid-cook, from the oven's status.
         let state = cooking_on(&["cook"], 0);
-        assert!(matches!(control(&state, &wet), Err(SmError::Conflict(_))));
-        assert!(control(&with_steam_on(state), &wet).is_ok());
+        assert!(matches!(
+            main_control(&state, &wet),
+            Err(SmError::Conflict(_))
+        ));
+        assert!(main_control(&with_steam_on(state), &wet).is_ok());
 
         // In a preheat, from the stages: the stage after has no steam.
         let mut state = cooking_on(&["preheat", "cook"], 0);
         let raw = &mut state.oven_cook.as_mut().unwrap().raw_stages;
         raw[0] = stages::with_steam(&raw[0], 30.0);
-        assert!(matches!(control(&state, &wet), Err(SmError::Conflict(_))));
+        assert!(matches!(
+            main_control(&state, &wet),
+            Err(SmError::Conflict(_))
+        ));
 
         // Dry needs no steam.
         let dry = ControlRequest::Mode {
             mode: "dry".into(),
             celsius: Some(180.0),
         };
-        assert!(control(&cooking_on(&["cook"], 0), &dry).is_ok());
+        assert!(main_control(&cooking_on(&["cook"], 0), &dry).is_ok());
     }
 
     /// A local-mode state preheating to 32 °C, with a 2 °F tolerance, before
@@ -3016,7 +3699,7 @@ mod tests {
 
         // The oven still says it's idle.
         assert!(matches!(
-            control(&state, &ControlRequest::Descale),
+            main_control(&state, &ControlRequest::Descale),
             Err(SmError::Conflict(m)) if m.contains("already")
         ));
         let mut starting = state.clone();
